@@ -1,4 +1,3 @@
-
 // --- Standard Library Headers ---
 #include <stdio.h>      // For standard I/O (printf, perror, fopen, etc.)
 #include <stdlib.h>     // For general utilities (malloc, free, exit)
@@ -21,6 +20,8 @@
 const char *get_mime_type(const char *filename);
 void handle_sigchld(int sig);
 void handle_client(int client_socket);
+void serve_error_page(int client_socket, const char* http_status, const char* filepath);
+
 
 /**
  * @brief  The main entry point of the server application.
@@ -32,7 +33,7 @@ int main() {
     int addrlen = sizeof(address);
 
     // --- 1. Set up the listening socket ---
-    if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == 0) {
+    if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
         perror("socket failed");
         exit(EXIT_FAILURE);
     }
@@ -109,6 +110,49 @@ void handle_sigchld(int sig) {
     while (waitpid(-1, NULL, WNOHANG) > 0);
 }
 
+// ==============================================================================
+// === NEW HELPER FUNCTION TO SERVE CUSTOM ERROR PAGES ==========================
+// ==============================================================================
+/**
+ * @brief  Reads a specific error file (like 404.html) and sends it to the client.
+ * @param  client_socket The socket to send the response to.
+ * @param  http_status The full status line (e.g., "HTTP/1.1 404 Not Found").
+ * @param  filepath The local path to the error HTML file.
+ */
+void serve_error_page(int client_socket, const char* http_status, const char* filepath) {
+    FILE *file = fopen(filepath, "rb");
+    if (file == NULL) {
+        // Fallback if the error HTML file itself is missing or can't be read.
+        char response[BUFFER_SIZE];
+        sprintf(response, "%s\r\nContent-Length: 0\r\n\r\n", http_status);
+        write(client_socket, response, strlen(response));
+        return;
+    }
+
+    // Get the size of the error file
+    struct stat filestat;
+    stat(filepath, &filestat);
+    long file_size = filestat.st_size;
+
+    // Read the file content into memory
+    char *file_content = malloc(file_size);
+    if (file_content == NULL) { // Check if malloc failed
+        fclose(file);
+        // Not much we can do here, just close the connection
+        return;
+    }
+    fread(file_content, 1, file_size, file);
+    fclose(file);
+
+    // Prepare headers and send the response
+    char header[BUFFER_SIZE];
+    sprintf(header, "%s\r\nContent-Type: text/html\r\nContent-Length: %ld\r\n\r\n", http_status, file_size);
+    write(client_socket, header, strlen(header));
+    write(client_socket, file_content, file_size);
+    free(file_content);
+}
+
+
 /**
  * @brief  Handles the entire HTTP request/response cycle for a single client.
  * This function is executed by each child process.
@@ -129,13 +173,12 @@ void handle_client(int client_socket) {
     buffer[bytes_read] = '\0'; // Ensure the buffer is a null-terminated string.
 
     // Parse the first line of the request to get the method and URI.
-    // Example: "GET /index.html HTTP/1.1"
     sscanf(buffer, "%s %s %s", method, uri, version);
     printf("Request received: %s %s\n", method, uri);
 
-    // If the browser requests the root "/", default to serving "/index.html".
+    // If the browser requests the root "/", default to serving our educational index page.
     if (strcmp(uri, "/") == 0) {
-        strcpy(uri, "/index.html");
+        strcpy(uri, "/public/index.html");
     }
 
     // Construct the full local file path and perform a security check.
@@ -148,23 +191,20 @@ void handle_client(int client_socket) {
         return;
     }
 
-    // --- Main Logic: Check file and serve or send error ---
+    // --- UPDATED LOGIC to serve custom error pages ---
 
     // 1. Check if the file exists using stat().
     if (stat(filepath, &filestat) < 0) {
-        // stat() failed, which means the file doesn't exist. Send a 404 response.
-        printf("File not found: %s\n", filepath);
-        char *response = "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\n\r\n<h1>404 Not Found</h1>";
-        write(client_socket, response, strlen(response));
+        // stat() failed, which means the file doesn't exist. Serve the custom 404.html page.
+        printf("File not found, serving custom 404 page.\n");
+        serve_error_page(client_socket, "HTTP/1.1 404 Not Found", "./www/public/404.html");
     } else {
         // The file exists. Now, try to open it to check for read permissions.
         FILE *file = fopen(filepath, "rb");
         if (file == NULL) {
-            // fopen() failed. The OS blocked us, most likely due to permissions.
-            // Send a 403 Forbidden response.
-            printf("Access denied for file: %s\n", filepath);
-            char *response = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\n\r\n<h1>403 Forbidden</h1><p>You do not have permission to access this file.</p>";
-            write(client_socket, response, strlen(response));
+            // fopen() failed, likely due to permissions. Serve the custom 403.html page.
+            printf("Access denied, serving custom 403 page.\n");
+            serve_error_page(client_socket, "HTTP/1.1 403 Forbidden", "./www/public/403.html");
         } else {
             // 2. Success! We can serve the file.
             long file_size = filestat.st_size;
@@ -180,7 +220,7 @@ void handle_client(int client_socket) {
                 fread(file_content, 1, file_size, file);
                 fclose(file);
 
-                // Prepare the HTTP success headers.
+                // Prepare the HTTP success headers, getting the correct MIME type.
                 char header[BUFFER_SIZE];
                 sprintf(header, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %ld\r\n\r\n", get_mime_type(filepath), file_size);
 
